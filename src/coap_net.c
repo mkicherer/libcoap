@@ -4814,13 +4814,9 @@ handle_response(coap_context_t *context, coap_session_t *session,
           coap_send_rst_lkd(session, rcvd);
         return;
       }
-    } else if (rcvd->type == COAP_MESSAGE_ACK) {
-      if (rcvd->mid == session->last_resp_mid) {
-        /* Duplicate response */
-        return;
-      }
     }
-    session->last_resp_mid = rcvd->mid;
+    if (rcvd->type != COAP_MESSAGE_ACK)
+      session->last_resp_mid = rcvd->mid;
   }
   /* Check to see if checking out extended token support */
   if (session->max_token_checked == COAP_EXT_T_CHECKING &&
@@ -5312,6 +5308,13 @@ coap_dispatch_pdu(coap_context_t *context, coap_session_t *session,
       packet_is_bad = 1;
       goto cleanup;
     }
+#if COAP_CLIENT_SUPPORT
+    if (COAP_PROTO_NOT_RELIABLE(session->proto) && COAP_PDU_IS_RESPONSE(pdu) &&
+        (!sent || !COAP_PDU_IS_REQUEST(sent->pdu))) {
+      coap_log_debug("dropped unmatched ACK response for mid=0x%04x\n", pdu->mid);
+      goto cleanup;
+    }
+#endif /* COAP_CLIENT_SUPPORT */
 
 #if COAP_SERVER_SUPPORT
     /* if sent code was >= 64 the message might have been a

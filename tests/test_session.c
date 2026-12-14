@@ -1097,6 +1097,105 @@ t_retry_dgram(coap_context_t *context, coap_session_t *s, uint8_t *data, size_t 
 }
 
 static void
+t_session_duplicate_piggybacked_response(void) {
+  coap_context_t *context = coap_new_context(NULL);
+  coap_address_t addr;
+  coap_session_t *s;
+  coap_pdu_t *request;
+  coap_mid_t mid;
+  uint8_t token = 0xa0;
+  uint8_t response[] = { 0x61, COAP_RESPONSE_CODE_CONTENT, 0, 0, 0xa0 };
+  uint8_t notification[] = { 0x51, COAP_RESPONSE_CODE_CONTENT, 0x56, 0x78, 0xb0 };
+  uint8_t empty_ack[] = { 0x60, 0, 0, 0 };
+  uint8_t separate[] = { 0x41, COAP_RESPONSE_CODE_CONTENT, 0x12, 0x34, 0xc0 };
+
+  CU_ASSERT_PTR_NOT_NULL_FATAL(context);
+  coap_address_init(&addr);
+  addr.size = sizeof(struct sockaddr_in6);
+  addr.addr.sin6.sin6_family = AF_INET6;
+  addr.addr.sin6.sin6_addr = in6addr_loopback;
+  addr.addr.sin6.sin6_port = htons(20011);
+  s = coap_new_client_session(context, NULL, &addr, COAP_PROTO_UDP);
+  CU_ASSERT_PTR_NOT_NULL_FATAL(s);
+  s->sock.lfunc[COAP_LAYER_SESSION].l_write = t_retry_write;
+  s->max_token_checked = COAP_EXT_T_CHECKED;
+  coap_register_response_handler(context, t_retry_response);
+  retry_ack_count = retry_response_count = 0;
+
+  request = coap_new_pdu(COAP_MESSAGE_CON, COAP_REQUEST_CODE_GET, s);
+  CU_ASSERT_PTR_NOT_NULL_FATAL(request);
+  CU_ASSERT(coap_add_token(request, 1, &token));
+  mid = coap_send(s, request);
+  CU_ASSERT(mid != COAP_INVALID_MID);
+  response[2] = (uint8_t)(mid >> 8);
+  response[3] = (uint8_t)mid;
+  response[4] = 0xff;
+  t_retry_dgram(context, s, response, sizeof(response));
+  CU_ASSERT_EQUAL(retry_response_count, 0);
+  CU_ASSERT_PTR_NOT_NULL(context->sendqueue);
+  response[4] = token;
+  t_retry_dgram(context, s, response, sizeof(response));
+  CU_ASSERT_EQUAL(retry_response_count, 1);
+
+  token = 0xb0;
+  request = coap_new_pdu(COAP_MESSAGE_CON, COAP_REQUEST_CODE_GET, s);
+  CU_ASSERT_PTR_NOT_NULL_FATAL(request);
+  CU_ASSERT(coap_add_token(request, 1, &token));
+  mid = coap_send(s, request);
+  CU_ASSERT(mid != COAP_INVALID_MID);
+  empty_ack[2] = (uint8_t)(mid >> 8);
+  empty_ack[3] = (uint8_t)mid;
+  t_retry_dgram(context, s, empty_ack, sizeof(empty_ack));
+  separate[2] = response[2];
+  separate[3] = response[3];
+  separate[4] = token;
+  t_retry_dgram(context, s, separate, sizeof(separate));
+  CU_ASSERT_EQUAL(retry_response_count, 2);
+  CU_ASSERT_EQUAL(retry_ack_count, 1);
+
+  t_retry_dgram(context, s, notification, sizeof(notification));
+  CU_ASSERT_EQUAL(retry_response_count, 3);
+  t_retry_dgram(context, s, response, sizeof(response));
+  CU_ASSERT_EQUAL(retry_response_count, 3);
+
+  token = 0xc0;
+  request = coap_new_pdu(COAP_MESSAGE_CON, COAP_REQUEST_CODE_GET, s);
+  CU_ASSERT_PTR_NOT_NULL_FATAL(request);
+  CU_ASSERT(coap_add_token(request, 1, &token));
+  mid = coap_send(s, request);
+  CU_ASSERT(mid != COAP_INVALID_MID);
+  notification[2] = (uint8_t)(mid >> 8);
+  notification[3] = (uint8_t)mid;
+  t_retry_dgram(context, s, notification, sizeof(notification));
+  CU_ASSERT_EQUAL(retry_response_count, 4);
+  response[1] = COAP_RESPONSE_CODE(404);
+  response[2] = (uint8_t)(mid >> 8);
+  response[3] = (uint8_t)mid;
+  response[4] = token;
+  t_retry_dgram(context, s, response, sizeof(response));
+  CU_ASSERT_EQUAL(retry_response_count, 5);
+
+  request = coap_new_pdu(COAP_MESSAGE_CON, COAP_REQUEST_CODE_GET, s);
+  CU_ASSERT_PTR_NOT_NULL_FATAL(request);
+  CU_ASSERT(coap_add_token(request, 1, &token));
+  mid = coap_send(s, request);
+  CU_ASSERT(mid != COAP_INVALID_MID);
+  empty_ack[2] = (uint8_t)(mid >> 8);
+  empty_ack[3] = (uint8_t)mid;
+  t_retry_dgram(context, s, empty_ack, sizeof(empty_ack));
+  separate[2] = 0x12;
+  separate[3] = 0x34;
+  separate[4] = token;
+  t_retry_dgram(context, s, separate, sizeof(separate));
+  CU_ASSERT_EQUAL(retry_response_count, 6);
+  CU_ASSERT_EQUAL(retry_ack_count, 2);
+  CU_ASSERT_EQUAL(retry_ack_mid, 0x1234);
+
+  coap_session_release(s);
+  coap_free_context(context);
+}
+
+static void
 t_session_separate_retry(void) {
   static const uint8_t body[] = "request body";
   unsigned int code;
@@ -1619,6 +1718,7 @@ t_init_session_tests(void) {
   SESSION_TEST(suite, t_session4);
   SESSION_TEST(suite, t_session5);
   SESSION_TEST(suite, t_session_max_transmit_time);
+  SESSION_TEST(suite, t_session_duplicate_piggybacked_response);
   SESSION_TEST(suite, t_session_separate_retry);
   SESSION_TEST(suite, t_session_retry_non_and_ack);
   SESSION_TEST(suite, t_io_next_timeout_wrap);
