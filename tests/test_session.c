@@ -1096,6 +1096,87 @@ t_retry_dgram(coap_context_t *context, coap_session_t *s, uint8_t *data, size_t 
   coap_lock_unlock();
 }
 
+#if COAP_SERVER_SUPPORT
+static unsigned int cached_request_count;
+static uint8_t cached_response[64];
+static size_t cached_response_len;
+
+static ssize_t
+t_cached_response_write(coap_session_t *s COAP_UNUSED, const uint8_t *data, size_t len) {
+  cached_response_len = len < sizeof(cached_response) ? len : sizeof(cached_response);
+  memcpy(cached_response, data, cached_response_len);
+  return (ssize_t)len;
+}
+
+static void
+t_cached_request_handler(coap_resource_t *resource COAP_UNUSED,
+                         coap_session_t *s COAP_UNUSED,
+                         const coap_pdu_t *request COAP_UNUSED,
+                         const coap_string_t *query COAP_UNUSED,
+                         coap_pdu_t *response) {
+  cached_request_count++;
+  coap_pdu_set_code(response, COAP_RESPONSE_CODE_CHANGED);
+}
+
+static void
+t_session_cached_response_collision(void) {
+  coap_context_t *context = coap_new_context(NULL);
+  coap_session_t *s;
+  coap_resource_t *resource;
+  uint8_t con[] = { 0x41, COAP_REQUEST_CODE_GET, 0x12, 0x34, 0x04, 0xb1, 'x' };
+  uint8_t non[] = { 0x51, COAP_REQUEST_CODE_POST, 0x12, 0x34, 0x08, 0xb1, 'x' };
+  uint8_t different_con[] = { 0x41, COAP_REQUEST_CODE_POST, 0x12, 0x34, 0x04, 0xb1, 'x' };
+  uint8_t block_con[] = {
+    0x41, COAP_REQUEST_CODE_POST, 0x12, 0x35, 0x09,
+    0xb1, 'x', 0xd1, 0x03, 0x00, 0xff, 'a'
+  };
+
+  CU_ASSERT_PTR_NOT_NULL_FATAL(context);
+  coap_context_set_block_mode(context, COAP_BLOCK_USE_LIBCOAP | COAP_BLOCK_SINGLE_BODY);
+  s = t_setup_session(context, COAP_PROTO_UDP, 20011);
+  CU_ASSERT_PTR_NOT_NULL_FATAL(s);
+  s->sock.lfunc[COAP_LAYER_SESSION].l_write = t_cached_response_write;
+  s->max_token_checked = COAP_EXT_T_CHECKED;
+  resource = coap_resource_init(coap_make_str_const("x"), 0);
+  CU_ASSERT_PTR_NOT_NULL_FATAL(resource);
+  coap_register_handler(resource, COAP_REQUEST_GET, t_cached_request_handler);
+  coap_register_handler(resource, COAP_REQUEST_POST, t_cached_request_handler);
+  coap_add_resource(context, resource);
+  cached_request_count = 0;
+  cached_response_len = 0;
+
+  t_retry_dgram(context, s, con, sizeof(con));
+  CU_ASSERT_EQUAL(cached_request_count, 1);
+  CU_ASSERT(cached_response_len >= 5);
+  CU_ASSERT_EQUAL(cached_response[0] >> 4 & 3, COAP_MESSAGE_ACK);
+  CU_ASSERT_EQUAL(cached_response[4], 0x04);
+
+  t_retry_dgram(context, s, con, sizeof(con));
+  CU_ASSERT_EQUAL(cached_request_count, 1);
+  CU_ASSERT_EQUAL(cached_response[0] >> 4 & 3, COAP_MESSAGE_ACK);
+
+  t_retry_dgram(context, s, non, sizeof(non));
+  CU_ASSERT_EQUAL(cached_request_count, 2);
+  CU_ASSERT_EQUAL(cached_response[0] >> 4 & 3, COAP_MESSAGE_NON);
+  CU_ASSERT_EQUAL(cached_response[4], 0x08);
+
+  t_retry_dgram(context, s, different_con, sizeof(different_con));
+  CU_ASSERT_EQUAL(cached_request_count, 3);
+
+  coap_ticks(&s->last_resp_expires);
+  t_retry_dgram(context, s, different_con, sizeof(different_con));
+  CU_ASSERT_EQUAL(cached_request_count, 4);
+
+  t_retry_dgram(context, s, block_con, sizeof(block_con));
+  CU_ASSERT_EQUAL(cached_request_count, 5);
+  t_retry_dgram(context, s, block_con, sizeof(block_con));
+  CU_ASSERT_EQUAL(cached_request_count, 5);
+
+  coap_session_release(s);
+  coap_free_context(context);
+}
+#endif /* COAP_SERVER_SUPPORT */
+
 static void
 t_session_duplicate_piggybacked_response(void) {
   coap_context_t *context = coap_new_context(NULL);
@@ -1718,6 +1799,9 @@ t_init_session_tests(void) {
   SESSION_TEST(suite, t_session4);
   SESSION_TEST(suite, t_session5);
   SESSION_TEST(suite, t_session_max_transmit_time);
+#if COAP_SERVER_SUPPORT
+  SESSION_TEST(suite, t_session_cached_response_collision);
+#endif /* COAP_SERVER_SUPPORT */
   SESSION_TEST(suite, t_session_duplicate_piggybacked_response);
   SESSION_TEST(suite, t_session_separate_retry);
   SESSION_TEST(suite, t_session_retry_non_and_ack);

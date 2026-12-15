@@ -298,6 +298,8 @@ struct coap_session_t {
   uint8_t cid_addr_pending;       /**< Set if cid_addr_info is to be used once
                                        the record is authenticated */
   coap_pdu_t *last_resp_pdu;      /**< Cached copy of last ACK response PDU */
+  coap_digest_t last_req_digest;  /**< Digest of the corresponding request */
+  coap_tick_t last_resp_expires;  /**< Expiration of the cached response */
 #endif /* COAP_SERVER_SUPPORT */
 #if COAP_CLIENT_SUPPORT
   coap_pdu_t *resp_pdu;           /**< PDU returned in coap_send_recv() call */

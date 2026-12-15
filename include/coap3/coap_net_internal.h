@@ -563,6 +563,8 @@ unsigned int coap_calc_timeout(coap_session_t *session, unsigned char r);
  */
 int coap_check_code_class(coap_session_t *session, coap_pdu_t *pdu);
 
+struct coap_digest_t;
+
 /**
  * Sends a CoAP message to given peer. The memory that is
  * allocated for the pdu will be released by coap_send_internal().
@@ -574,14 +576,14 @@ int coap_check_code_class(coap_session_t *session, coap_pdu_t *pdu);
  *
  * @param session   The CoAP session.
  * @param pdu       The CoAP PDU to send.
- * @param request_pdu The request pdu if caching last CON request / response,
+ * @param request_digest The original request digest if caching a CON response,
  *                    else NULL (the usual calling case).
  *
  * @return          The message id of the sent message or @c
  *                  COAP_INVALID_MID on error.
  */
 coap_mid_t coap_send_internal(coap_session_t *session, coap_pdu_t *pdu,
-                              coap_pdu_t *request_pdu);
+                              const struct coap_digest_t *request_digest);
 
 /**
  * Delay the sending of the first client request until some other negotiation

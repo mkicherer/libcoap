@@ -2131,6 +2131,25 @@ error:
   return COAP_INVALID_MID;
 }
 
+#if COAP_SERVER_SUPPORT
+static int
+coap_request_digest(const coap_pdu_t *pdu, coap_digest_t *digest) {
+  coap_digest_ctx_t *ctx = coap_digest_setup();
+
+  if (!ctx)
+    return 0;
+  if ((pdu->used_size &&
+       (!pdu->token || !coap_digest_update(ctx, pdu->token, pdu->used_size))) ||
+      !coap_digest_update(ctx, (const uint8_t *)&pdu->type, sizeof(pdu->type)) ||
+      !coap_digest_update(ctx, (const uint8_t *)&pdu->code, sizeof(pdu->code)) ||
+      !coap_digest_update(ctx, (const uint8_t *)&pdu->mid, sizeof(pdu->mid))) {
+    coap_digest_free(ctx);
+    return 0;
+  }
+  return coap_digest_final(ctx, digest);
+}
+#endif /* COAP_SERVER_SUPPORT */
+
 static int
 prepend_508_ip(coap_session_t *session, coap_pdu_t *pdu) {
   char addr_str[INET6_ADDRSTRLEN + 8 + 1];
@@ -2247,12 +2266,13 @@ prepend_508_ip(coap_session_t *session, coap_pdu_t *pdu) {
 }
 
 coap_mid_t
-coap_send_internal(coap_session_t *session, coap_pdu_t *pdu, coap_pdu_t *request_pdu) {
+coap_send_internal(coap_session_t *session, coap_pdu_t *pdu,
+                   const struct coap_digest_t *request_digest) {
   uint8_t r;
   ssize_t bytes_written;
 
 #if ! COAP_SERVER_SUPPORT
-  (void)request_pdu;
+  (void)request_digest;
 #endif /* COAP_SERVER_SUPPORT */
   pdu->session = session;
   if (session->disconnect_pending) {
@@ -2398,12 +2418,16 @@ coap_send_internal(coap_session_t *session, coap_pdu_t *pdu, coap_pdu_t *request
 
 #if COAP_SERVER_SUPPORT
   if (session->last_resp_pdu != pdu &&
-      request_pdu && COAP_PROTO_NOT_RELIABLE(session->proto) &&
-      COAP_PDU_IS_REQUEST(request_pdu) &&
+      request_digest && COAP_PROTO_NOT_RELIABLE(session->proto) &&
       COAP_PDU_IS_RESPONSE(pdu) && pdu->type == COAP_MESSAGE_ACK) {
+    coap_tick_t now;
+
     coap_delete_pdu_lkd(session->last_resp_pdu);
-    session->last_resp_pdu = pdu;
-    coap_pdu_reference_lkd(session->last_resp_pdu);
+    session->last_req_digest = *request_digest;
+    coap_ticks(&now);
+    session->last_resp_expires = now + (coap_tick_t)COAP_EXCHANGE_LIFETIME(session) *
+                                 COAP_TICKS_PER_SECOND;
+    session->last_resp_pdu = coap_pdu_reference_lkd(pdu);
   }
 #endif /* COAP_SERVER_SUPPORT */
 
@@ -3973,7 +3997,7 @@ static coap_resource_t resource_uri_wellknown;
 
 static void
 handle_request(coap_context_t *context, coap_session_t *session, coap_pdu_t *pdu,
-               coap_pdu_t *orig_pdu) {
+               const coap_digest_t *request_digest) {
   coap_method_handler_t h = NULL;
   coap_pdu_t *response = NULL;
   coap_opt_filter_t opt_filter;
@@ -4590,7 +4614,7 @@ skip_handler:
         goto finish;
       }
 #endif /* COAP_Q_BLOCK_SUPPORT */
-      if (coap_send_internal(session, response, orig_pdu ? orig_pdu : pdu) == COAP_INVALID_MID) {
+      if (coap_send_internal(session, response, request_digest) == COAP_INVALID_MID) {
         coap_log_debug("cannot send response for mid=0x%04x\n", mid);
         goto finish;
       }
@@ -5114,6 +5138,10 @@ coap_dispatch_pdu(coap_context_t *context, coap_session_t *session,
   int is_ext_token_rst = 0;
   int oscore_invalid = 0;
   int is_local_mcast = 0;
+#if COAP_SERVER_SUPPORT
+  coap_digest_t request_digest;
+  int request_digest_valid = 0;
+#endif /* COAP_SERVER_SUPPORT */
 
   coap_pdu_reference_lkd(pdu);
   pdu->session = session;
@@ -5145,27 +5173,43 @@ coap_dispatch_pdu(coap_context_t *context, coap_session_t *session,
   coap_option_filter_clear(&opt_filter);
 
 #if COAP_SERVER_SUPPORT
-  /* See if this a repeat request */
-  if (COAP_PDU_IS_REQUEST(pdu) && session->last_resp_pdu &&
-      pdu->mid == session->last_resp_pdu->mid) {
-#if COAP_OSCORE_SUPPORT
-    uint8_t oscore_encryption = session->oscore_encryption;
+  if (COAP_PROTO_NOT_RELIABLE(session->proto) &&
+      COAP_PDU_IS_REQUEST(pdu) && pdu->type == COAP_MESSAGE_CON) {
+    request_digest_valid = coap_request_digest(pdu, &request_digest);
+    if (!request_digest_valid)
+      coap_log_warn("cannot check or cache request: request digest failed\n");
+  }
 
-    session->oscore_encryption = 0;
+  if (COAP_PDU_IS_REQUEST(pdu) && pdu->type == COAP_MESSAGE_CON &&
+      session->last_resp_pdu && pdu->mid == session->last_resp_pdu->mid) {
+    coap_tick_t now;
+
+    coap_ticks(&now);
+    if (!coap_ticks_lt(now, session->last_resp_expires)) {
+      coap_delete_pdu_lkd(session->last_resp_pdu);
+      session->last_resp_pdu = NULL;
+    } else if (!request_digest_valid) {
+      goto finish;
+    } else if (memcmp(&request_digest, &session->last_req_digest,
+                      sizeof(request_digest)) == 0) {
+#if COAP_OSCORE_SUPPORT
+      uint8_t oscore_encryption = session->oscore_encryption;
+
+      session->oscore_encryption = 0;
 #endif /* COAP_OSCORE_SUPPORT */
-    /* Account for coap_send_internal() doing a coap_delete_pdu() and
-       last_resp_pdu must not be removed */
-    coap_pdu_reference_lkd(session->last_resp_pdu);
-    coap_log_debug("Retransmit response to duplicate request\n");
-    if (coap_send_internal(session, session->last_resp_pdu, NULL) != COAP_INVALID_MID) {
+      /* coap_send_internal() releases the response after sending. */
+      coap_pdu_reference_lkd(session->last_resp_pdu);
+      coap_log_debug("Retransmit response to duplicate request\n");
+      if (coap_send_internal(session, session->last_resp_pdu, NULL) != COAP_INVALID_MID) {
+#if COAP_OSCORE_SUPPORT
+        session->oscore_encryption = oscore_encryption;
+#endif /* COAP_OSCORE_SUPPORT */
+        goto finish;
+      }
 #if COAP_OSCORE_SUPPORT
       session->oscore_encryption = oscore_encryption;
 #endif /* COAP_OSCORE_SUPPORT */
-      goto finish;
     }
-#if COAP_OSCORE_SUPPORT
-    session->oscore_encryption = oscore_encryption;
-#endif /* COAP_OSCORE_SUPPORT */
   }
 #endif /* COAP_SERVER_SUPPORT */
   if (pdu->type == COAP_MESSAGE_NON || pdu->type == COAP_MESSAGE_CON) {
@@ -5561,7 +5605,8 @@ coap_dispatch_pdu(coap_context_t *context, coap_session_t *session,
 #endif /* !COAP_DISABLE_TCP */
 #if COAP_SERVER_SUPPORT
     if (COAP_PDU_IS_REQUEST(pdu))
-      handle_request(context, session, pdu, orig_pdu);
+      handle_request(context, session, pdu,
+                     request_digest_valid ? &request_digest : NULL);
     else
 #endif /* COAP_SERVER_SUPPORT */
 #if COAP_CLIENT_SUPPORT
